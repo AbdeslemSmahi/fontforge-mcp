@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- Copy next to an exported font and open proof.html?font=MyFont.woff2 (optional: &text=...&features=ss01,tnum&dir=rtl). -->
+<html lang="en">
+<meta charset="utf-8">
+<title>Font proof</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 24px; color: #111; background: #fff; }
+  h2 { font-size: 12px; font-weight: 600; margin: 28px 0 6px; color: #555; }
+  .p { font-family: Proof; overflow-wrap: anywhere; }
+  .big { font-size: 64px; line-height: 1.25; }
+  .off { font-kerning: none; color: #777; }
+  #error { color: #b00020; font-weight: 600; }
+</style>
+<h1 id="name"></h1>
+<p id="error" role="alert"></p>
+<main id="out"></main>
+<script>
+  const query = new URLSearchParams(location.search);
+  const file = query.get("font") || "";
+  const text = query.get("text") || "The quick brown fox jumps over the lazy dog. 0123456789";
+  const features = (query.get("features") || "").split(",").filter(Boolean);
+  const out = document.getElementById("out");
+  document.getElementById("name").textContent = file;
+  out.dir = query.get("dir") || "ltr";
+
+  function add(title, content, className = "p big", style = {}) {
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    const line = document.createElement("div");
+    line.className = className;
+    line.textContent = content;
+    Object.assign(line.style, style);
+    out.append(heading, line);
+  }
+
+  new FontFace("Proof", `url("${encodeURI(file)}")`).load().then((face) => {
+    document.fonts.add(face);
+    add("Your text", text);
+    for (const tag of features) add(`Feature ${tag}`, text, "p big", { fontFeatureSettings: `"${tag}"` });
+    if (!query.get("text")) {
+      add("Spacing, capitals", "HHOHH HHOOHH HAH HTH HVH");
+      add("Spacing, lowercase", "nnonn nnoonn nanbncndnenfngnhninjnknlnm nnpnqnrnsntnunvnwnxnynzn");
+    }
+    const pairs = query.get("text") || "AV AW AY AT To Ta Te Ty Va Vo Wa We Ya Yo LT LY P. F, r. y. “A” L’";
+    add("Kerning on", pairs);
+    add("Kerning off", pairs, "p big off");
+    for (const size of [48, 32, 24, 16, 12]) add(`${size}px`, text, "p", { fontSize: `${size}px` });
+  }).catch((error) => {
+    document.getElementById("error").textContent = `Could not load the font "${file}": ${error.message}`;
+  });
+</script>
+</html>
