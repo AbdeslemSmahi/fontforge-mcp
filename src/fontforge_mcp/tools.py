@@ -602,7 +602,7 @@ def call_glyphs(
     method: str, glyphs: list[str], args: list = [], kwargs: dict[str, Any] = {}, font: str | None = None
 ):
     """Call any FontForge glyph method on each glyph (["*"] for all). Examples: addReference ["acute",
-    [1, 0, 0, 1, 120, 0]], appendAccent ["acute"], addAnchorPoint ["top", "base", 250, 700], addExtrema, unlinkRef,
+    [1, 0, 0, 1, 120, 0]], addAnchorPoint ["top", "base", 250, 700], addExtrema, unlinkRef,
     getPosSub ["*"], removePosSub, autoHint, autoInstr, clear. Special values work as in call_font."""
     f = _font(font)
     names = _glyph_names(f, glyphs)
