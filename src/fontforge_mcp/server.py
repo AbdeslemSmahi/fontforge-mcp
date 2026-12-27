@@ -43,11 +43,15 @@ class Bridge:
     def call(self, tool, args):
         with self.lock:
             if self.process is None or self.process.poll() is not None:
+                fontforge = find_fontforge()
+                # Like FontForge's own launcher: without these it cannot find potrace to trace bitmaps.
+                path = os.path.dirname(fontforge) + os.pathsep + os.environ.get("PATH", "")
                 self.process = subprocess.Popen(
-                    [find_fontforge(), "-lang=py", "-script", str(Path(__file__).with_name("worker.py"))],
+                    [fontforge, "-lang=py", "-script", str(Path(__file__).with_name("worker.py"))],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
+                    env={"AUTOTRACE": "potrace", **os.environ, "PATH": path},
                 )
             timer = threading.Timer(TIMEOUT, self.process.kill)
             timer.start()

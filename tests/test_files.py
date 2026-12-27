@@ -29,6 +29,9 @@ def test_glyph_export_import_and_render(demo, tmp_path):
     with pytest.raises(RuntimeError, match="autotrace"):
         demo(("import_outline", {"glyph": "V", "path": png}))
     assert len(demo(("get_outline", {"glyph": "V"}))["contours"]) == 1  # the failed import kept the outline
+    demo(("import_outline", {"glyph": "V", "path": png, "autotrace": True}))
+    traced = demo(("glyph_info", {"glyph": "V"}))["bounding_box"]
+    assert all(abs(a - b) < 10 for a, b in zip(traced, [50, 0, 450, 700]))
     image = demo(("render_text", {"text": "AV", "size": 64}))
     assert base64.b64decode(image.data).startswith(b"\x89PNG")
     with pytest.raises(RuntimeError, match="no glyph for: Z"):
