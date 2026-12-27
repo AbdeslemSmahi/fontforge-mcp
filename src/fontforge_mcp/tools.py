@@ -1,0 +1,473 @@
+"""Every MCP tool. The server imports this file for signatures; the worker runs it inside FontForge."""
+import ast
+import base64
+import ctypes
+import fnmatch
+import math
+import os
+import sys
+import tempfile
+from typing import Any
+
+try:
+    import fontforge
+    import psMat
+except ImportError:
+    fontforge = psMat = None  # in the server process, where only the signatures are read
+
+TOOLS = {}
+
+
+def tool(read_only=False):
+    def register(fn):
+        fn.read_only = read_only
+        TOOLS[fn.__name__] = fn
+        return fn
+
+    return register
+
+
+# ---------------------------------------------------------------- helpers
+
+_fonts = {}
+_next_id = 1
+
+
+def open_fonts():
+    """Font ids, kept in step with FontForge's own list so run_python may open and close fonts too."""
+    global _next_id
+    live = fontforge.fonts()
+    for key in [k for k, f in _fonts.items() if not any(f is x for x in live)]:
+        del _fonts[key]
+    for f in live:
+        if not any(f is x for x in _fonts.values()):
+            _fonts[f"f{_next_id}"] = f
+            _next_id += 1
+    return _fonts
+
+
+def _font(font_id):
+    fonts = open_fonts()
+    if font_id is None and len(fonts) == 1:
+        return next(iter(fonts.values()))
+    if font_id not in fonts:
+        raise ValueError(f"font must be one of the open fonts: {list(fonts) or 'none open, use open_font or new_font'}")
+    return fonts[font_id]
+
+
+def _font_id(font):
+    return next(k for k, f in open_fonts().items() if f is font)
+
+
+def _glyph(font, name):
+    if name not in font:
+        raise ValueError(f"no glyph named {name!r} in this font")
+    return font[name]
+
+
+def _glyph_names(font, names):
+    if names == ["*"]:
+        return [g.glyphname for g in font.glyphs()]
+    return [_glyph(font, n).glyphname for n in names]
+
+
+def _output(path, overwrite):
+    path = os.path.abspath(path)
+    if not os.path.isdir(os.path.dirname(path)):
+        raise ValueError(f"folder does not exist: {os.path.dirname(path)}")
+    if os.path.exists(path) and not overwrite:
+        raise ValueError(f"{path} already exists; pass overwrite=true to replace it")
+    return path
+
+
+def _input(path):
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        raise ValueError(f"file not found: {path}")
+    return path
+
+
+def _members(obj):
+    return [n for n in dir(obj) if not n.startswith("__")]
+
+
+def to_json(v):
+    if v is None or isinstance(v, (bool, int, float, str)):
+        return v
+    if isinstance(v, (bytes, bytearray)):
+        return {"base64": base64.b64encode(v).decode()}
+    if isinstance(v, dict):
+        return {str(k): to_json(x) for k, x in v.items()}
+    if isinstance(v, fontforge.font):
+        return {"font": _font_id(v)}
+    if isinstance(v, fontforge.glyph):
+        return {"glyph": v.glyphname}
+    if isinstance(v, fontforge.point):
+        return [v.x, v.y, bool(v.on_curve), v.type]
+    if isinstance(v, fontforge.contour):
+        return {"closed": bool(v.closed), "points": [to_json(p) for p in v]}
+    if isinstance(v, fontforge.layer):
+        return {"quadratic": bool(v.is_quadratic), "contours": [to_json(c) for c in v]}
+    if isinstance(v, fontforge.private):
+        return {k: to_json(v[k]) for k in v}
+    if isinstance(v, fontforge.math):
+        # Reading any constant creates the MATH table, so look before touching.
+        return {n: to_json(getattr(v, n)) for n in _members(v) if n not in ("clear", "exists")} if v.exists() else None
+    if isinstance(v, fontforge.selection):
+        return [g.glyphname for g in v.byGlyphs]
+    try:
+        return [to_json(x) for x in v]
+    except TypeError:
+        return repr(v)
+
+
+def _arg(v, font=None):
+    """JSON to what FontForge expects: tuples, bytes, and references to fonts, glyphs and outlines."""
+    if isinstance(v, list):
+        return tuple(_arg(x, font) for x in v)
+    if isinstance(v, dict):
+        if set(v) == {"base64"}:
+            return base64.b64decode(v["base64"])
+        if set(v) == {"font"}:
+            return _font(v["font"])
+        if set(v) == {"glyph"}:
+            return _glyph(font, v["glyph"])
+        if set(v) == {"outline"}:
+            return _glyph(font, v["outline"]).foreground
+        return {k: _arg(x, font) for k, x in v.items()}
+    return v
+
+
+def _invoke(obj, method, args=(), kwargs=None, font=None):
+    fn = getattr(obj, method)
+    if not callable(fn):
+        raise ValueError(f"{method} is a property, not a method")
+    args, kwargs = _arg(list(args or []), font), _arg(kwargs or {}, font)
+    before = sys.getrefcount(obj)
+    result = fn(*args, **kwargs)
+    # FontForge bug: some methods (glyph.export) return self without owning a reference, which frees a live object.
+    if sys.getrefcount(obj) < before + (result is obj):
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(obj))
+    return result
+
+
+def _holder(obj, name):
+    """Resolve "math.AxisHeight" and "private.BlueValues" to the object that holds the value."""
+    head, _, rest = name.partition(".")
+    return (getattr(obj, head), rest) if rest else (obj, name)
+
+
+def _get(obj, name):
+    holder, key = _holder(obj, name)
+    if isinstance(holder, fontforge.math) and not holder.exists():
+        return None
+    return holder[key] if isinstance(holder, fontforge.private) else getattr(holder, key)
+
+
+def _set(obj, properties):
+    for name, value in properties.items():
+        holder, key = _holder(obj, name)
+        if isinstance(holder, fontforge.private):
+            holder[key] = _arg(value)
+        else:
+            setattr(holder, key, _arg(value))
+
+
+def _read(obj, patterns, skip=()):
+    names = [n for n in _members(obj) if n not in skip and not callable(getattr(obj, n))]
+    found = {}
+    for pattern in patterns:
+        matches = [pattern] if "." in pattern else fnmatch.filter(names, pattern)
+        if not matches:
+            raise ValueError(f"no property matches {pattern!r}")
+        found.update({n: to_json(_get(obj, n)) for n in matches})
+    return found
+
+
+# ---------------------------------------------------------------- files
+
+@tool()
+def new_font(family: str, style: str = "Regular", em: int = 1000, encoding: str = "UnicodeFull"):
+    """Create an empty font and return its id."""
+    f = fontforge.font()
+    f.encoding = encoding
+    f.em = em
+    f.familyname = family
+    f.fullname = f"{family} {style}"
+    f.fontname = f"{family}-{style}".replace(" ", "")
+    f.weight = style
+    return {"font": _font_id(f)}
+
+
+@tool()
+def open_font(path: str, face: str | None = None):
+    """Open a font (.sfd .ttf .otf .woff .woff2 .pfb .svg .ufo .bdf .dfont ...) and return its id.
+    `face` picks one font inside a collection (.ttc); call_module fontsInFile lists them."""
+    path = _input(path)
+    f = fontforge.open(f"{path}({face})" if face else path)
+    return {"font": _font_id(f), "fontname": f.fontname, "glyphs": sum(1 for _ in f.glyphs())}
+
+
+@tool(read_only=True)
+def list_fonts():
+    """List open fonts with their ids, names, file paths and whether they have unsaved changes."""
+    return [
+        {"font": k, "fontname": f.fontname, "path": f.sfd_path or f.path, "unsaved": bool(f.changed)}
+        for k, f in open_fonts().items()
+    ]
+
+
+@tool()
+def save_font(path: str | None = None, font: str | None = None, overwrite: bool = False):
+    """Save the editable FontForge project (.sfd). Without a path it saves back to the project it was opened from."""
+    f = _font(font)
+    path = path or f.sfd_path
+    if not path or not path.lower().endswith((".sfd", ".sfdir")):
+        raise ValueError("give a path ending in .sfd; use generate_font for .otf, .ttf, .woff2 and others")
+    own = f.sfd_path and os.path.abspath(f.sfd_path) == os.path.abspath(path)
+    path = _output(path, overwrite or own)
+    f.save(path)
+    return {"saved": path}
+
+
+@tool()
+def generate_font(path: str, flags: list[str] = ["opentype"], font: str | None = None, overwrite: bool = False):
+    """Export a finished font. The extension picks the format: .otf .ttf .woff .woff2 .pfb .svg .ufo .cff ...
+    Flags include opentype, old-kern, dummy-dsig, round, no-hints, no-flex, omit-instructions, apple, PfEd-comments.
+    For bitmap or layer options use call_font generate; for collections call_font generateTtc."""
+    path = _output(path, overwrite)
+    _font(font).generate(path, flags=tuple(flags))
+    return {"generated": path, "bytes": os.path.getsize(path) if os.path.isfile(path) else None}
+
+
+@tool()
+def close_font(font: str | None = None, discard_changes: bool = False):
+    """Close a font. Refuses when there are unsaved changes unless discard_changes is true."""
+    f = _font(font)
+    if f.changed and not discard_changes:
+        raise ValueError("unsaved changes: use save_font first, or pass discard_changes=true")
+    f.close()
+    return {"open_fonts": list(open_fonts())}
+
+
+# ---------------------------------------------------------------- font and glyph data
+
+SUMMARY = """fontname familyname fullname weight version copyright italicangle em ascent descent capHeight xHeight upos
+uwidth encoding is_quadratic is_cid os2_weight os2_width os2_vendor path sfd_path changed layers gsub_lookups
+gpos_lookups""".split()
+
+
+@tool(read_only=True)
+def font_info(properties: list[str] = [], font: str | None = None):
+    """Read font properties: a summary by default, or the names given. Wildcards work ("os2_*", "hhea_*", "*").
+    Also sfnt_names, gasp, "private.BlueValues", "math.AxisHeight". See api_help font for all names."""
+    f = _font(font)
+    info = _read(f, properties or SUMMARY)
+    return info if properties else info | {"glyph_count": sum(1 for _ in f.glyphs())}
+
+
+@tool()
+def set_font_properties(properties: dict[str, Any], font: str | None = None):
+    """Set font properties, e.g. {"familyname": "Demo", "os2_weight": 700, "em": 1000, "private.BlueValues": [-10, 0],
+    "math.AxisHeight": 250, "sfnt_names": [["English (US)", "Designer", "Me"]]}. Changing em rescales glyphs."""
+    f = _font(font)
+    _set(f, properties)
+    return {n: to_json(_get(f, n)) for n in properties}
+
+
+@tool(read_only=True)
+def list_glyphs(pattern: str = "*", offset: int = 0, limit: int = 200, font: str | None = None):
+    """List glyphs as [name, unicode (-1 if none), advance width]. `pattern` filters names, e.g. "*.alt"."""
+    found = [g for g in _font(font).glyphs() if fnmatch.fnmatchcase(g.glyphname, pattern)]
+    return {"total": len(found), "glyphs": [[g.glyphname, g.unicode, g.width] for g in found[offset : offset + limit]]}
+
+
+@tool(read_only=True)
+def glyph_info(glyph: str, properties: list[str] = ["*"], font: str | None = None):
+    """Read glyph properties: metrics, unicode, references, anchorPoints, hints, comment, color and so on.
+    Substitutions, kerning and ligatures are under pos_sub. Use get_outline for the contours."""
+    g = _glyph(_font(font), glyph)
+    info = _read(g, properties, skip=("font", "foreground", "background", "layers", "layerrefs"))
+    if properties == ["*"]:
+        info = {k: v for k, v in info.items() if v not in (None, [], "")}
+        info |= {"bounding_box": g.boundingBox(), "pos_sub": g.getPosSub("*")}
+    return info
+
+
+@tool()
+def set_glyph_properties(glyphs: list[str], properties: dict[str, Any], font: str | None = None):
+    """Set properties on glyphs (["*"] for all), e.g. {"width": 600, "left_side_bearing": 40, "unicode": 65,
+    "glyphname": "A.alt", "color": 16711680, "anchorPoints": [["top", "base", 250, 700]]}."""
+    f = _font(font)
+    names = _glyph_names(f, glyphs)
+    for name in names:
+        _set(f[name], properties)
+    return {"changed": len(names)}
+
+
+@tool()
+def create_glyph(name: str | None = None, codepoint: int = -1, width: int | None = None, font: str | None = None):
+    """Create an empty glyph from a Unicode codepoint (65 for A), a name, or both."""
+    f = _font(font)
+    if name is None and codepoint < 0:
+        raise ValueError("give a name, a codepoint, or both")
+    if (name is not None and name in f) or (codepoint >= 0 and codepoint in f):
+        raise ValueError("that glyph already exists")
+    g = f.createChar(codepoint, name) if name else f.createChar(codepoint)
+    if width is not None:
+        g.width = width
+    return {"glyph": g.glyphname, "unicode": g.unicode, "width": g.width}
+
+
+@tool()
+def remove_glyphs(glyphs: list[str], font: str | None = None):
+    """Delete glyphs from the font."""
+    f = _font(font)
+    names = _glyph_names(f, glyphs)
+    for name in names:
+        f.removeGlyph(name)
+    return {"removed": names}
+
+
+# ---------------------------------------------------------------- outlines
+
+@tool(read_only=True)
+def get_outline(glyph: str, layer: str = "Fore", font: str | None = None):
+    """Get a glyph's contours. Points are [x, y, on_curve, type]; type is 0 curve, 1 corner, 2 tangent, 3 hv-curve.
+    Two off-curve points between on-curve points make a cubic segment (one in quadratic layers)."""
+    g = _glyph(_font(font), glyph)
+    return to_json(g.layers[layer]) | {"width": g.width, "references": to_json(g.references)}
+
+
+@tool()
+def set_outline(glyph: str, contours: list[dict[str, Any]], layer: str = "Fore", font: str | None = None):
+    """Replace a glyph's contours. Each is {"points": [[x, y, on_curve, type], ...], "closed": true}, as returned by
+    get_outline; on_curve defaults to true and type to corner. Outer contours run clockwise."""
+    g = _glyph(_font(font), glyph)
+    outline = fontforge.layer()
+    outline.is_quadratic = g.layers[layer].is_quadratic
+    for data in contours:
+        contour = fontforge.contour()
+        contour.is_quadratic = outline.is_quadratic
+        for x, y, *rest in data["points"]:
+            on_curve = bool(rest[0]) if rest else True
+            contour += fontforge.point(x, y, on_curve, rest[1] if len(rest) > 1 else fontforge.splineCorner)
+        contour.closed = data.get("closed", True)
+        outline += contour
+    g.layers[layer] = outline
+    return to_json(g.layers[layer])
+
+
+@tool()
+def import_outline(glyph: str, path: str, replace: bool = True, autotrace: bool = False, font: str | None = None):
+    """Import a drawing (.svg .eps .glif .ps ...) into a glyph. For a bitmap (.png .bmp ...) set autotrace."""
+    g = _glyph(_font(font), glyph)
+    path = _input(path)
+    old = g.foreground
+    if replace:
+        g.foreground = fontforge.layer()
+    try:
+        g.importOutlines(path)
+        if autotrace:
+            g.autoTrace()
+        if g.foreground.isEmpty():
+            raise ValueError("nothing was imported" + ("" if autotrace else "; bitmaps need autotrace=true"))
+    except Exception:
+        g.foreground = old
+        raise
+    return {"contours": len(g.foreground), "bounding_box": g.boundingBox()}
+
+
+@tool()
+def export_glyph(glyph: str, path: str, pixels: int = 512, font: str | None = None, overwrite: bool = False):
+    """Export one glyph to .svg .eps .pdf .glif, or to .png .bmp at the given pixel size."""
+    g = _glyph(_font(font), glyph)
+    path = _output(path, overwrite)
+    _invoke(g, "export", [path, pixels, 8] if path.lower().endswith((".png", ".bmp")) else [path])
+    return {"exported": path}
+
+
+def _flat(font, name):
+    """A glyph's contours with its references resolved."""
+    outline = font[name].foreground
+    for ref, matrix, *_ in font[name].references:
+        for contour in _flat(font, ref):
+            contour.transform(matrix)
+            outline += contour
+    return outline
+
+
+@tool(read_only=True)
+def render_text(text: str = "", glyphs: list[str] = [], size: int = 128, font: str | None = None):
+    """Render characters, or named glyphs, side by side as a PNG image so you can see the design."""
+    # shortcut: advance widths only, no kerning or ligatures; use HarfBuzz if shaping has to be checked.
+    f = _font(font)
+    names = _glyph_names(f, glyphs) if glyphs else []
+    missing = [c for c in text if ord(c) not in f]
+    if missing:
+        raise ValueError(f"the font has no glyph for: {''.join(missing)}")
+    names += [f[ord(c)].glyphname for c in text]
+    if not names:
+        raise ValueError("give text or glyphs")
+    line, x = fontforge.layer(), 0
+    for name in names:
+        outline = _flat(f, name)
+        line.is_quadratic = outline.is_quadratic
+        outline.transform(psMat.translate(x, 0))
+        for contour in outline:
+            line += contour
+        x += f[name].width
+    sheet = fontforge.font()
+    try:
+        sheet.ascent, sheet.descent = f.ascent, f.descent
+        g = sheet.createChar(-1, "sheet")
+        g.foreground = line
+        g.width = x
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "sheet.png")
+            _invoke(g, "export", [path, max(8, min(size, int(3000 * f.em / max(x, 1)))), 8])
+            with open(path, "rb") as png:
+                return {"png": base64.b64encode(png.read()).decode()}
+    finally:
+        sheet.close()
+
+
+@tool()
+def transform_glyphs(
+    glyphs: list[str],
+    scale: list[float] = [1, 1],
+    skew: float = 0,
+    rotate: float = 0,
+    translate: list[float] = [0, 0],
+    font: str | None = None,
+):
+    """Scale, then skew, rotate (both in degrees) and move glyphs (["*"] for all) around the origin."""
+    f = _font(font)
+    names = _glyph_names(f, glyphs)
+    matrix = psMat.scale(*scale)
+    for step in (psMat.skew(math.radians(skew)), psMat.rotate(math.radians(rotate)), psMat.translate(*translate)):
+        matrix = psMat.compose(matrix, step)
+    f.selection.select(*names)
+    f.transform(matrix)
+    return {"transformed": len(names), "matrix": matrix}
+
+
+PROBLEMS = {
+    1: "open contour", 2: "self-intersecting", 3: "wrong direction", 4: "flipped reference", 5: "missing extrema",
+    6: "GSUB names a missing glyph", 7: "too many points", 8: "too many hints", 9: "bad glyph name",
+    10: "maxp: points", 11: "maxp: paths", 12: "maxp: composite points", 13: "maxp: composite paths",
+    14: "maxp: instructions too long", 15: "maxp: references", 16: "maxp: references too deep",
+    18: "points too far apart", 19: "non-integral coordinates", 20: "missing anchor", 21: "duplicate name",
+    22: "duplicate unicode", 23: "overlapping hints",
+}  # fmt: skip
+
+
+@tool(read_only=True)
+def validate_font(font: str | None = None):
+    """Check every glyph and list problems by glyph name. Most are fixed with call_font and select ["*"]:
+    removeOverlap, correctDirection, addExtrema, round."""
+    f = _font(font)
+    f.validate(True)
+    states = {g.glyphname: g.validation_state for g in f.glyphs()}
+    problems = {n: [text for bit, text in PROBLEMS.items() if s >> bit & 1] for n, s in states.items()}
+    return {n: p for n, p in problems.items() if p}
