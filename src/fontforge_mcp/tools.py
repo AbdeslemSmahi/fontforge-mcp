@@ -5,7 +5,6 @@ import ctypes
 import fnmatch
 import math
 import os
-import sys
 import tempfile
 from typing import Any
 
@@ -113,6 +112,11 @@ def to_json(v):
     if isinstance(v, fontforge.math):
         # Reading any constant creates the MATH table, so look before touching.
         return {n: to_json(getattr(v, n)) for n in _members(v) if n not in ("clear", "exists")} if v.exists() else None
+    if repr(v).startswith("<fontforge.math.device_table"):
+        # FontForge crashes when one is iterated or its type is inspected; indexing by pixel size is safe.
+        return {size: v[size] for size in range(1, 256) if v[size]}
+    if isinstance(v, fontforge.mathKern):
+        return {n: to_json(getattr(v, n)) for n in _members(v)}
     if isinstance(v, fontforge.selection):
         return [g.glyphname for g in v.byGlyphs]
     try:
@@ -142,13 +146,21 @@ def _invoke(obj, method, args=(), kwargs=None, font=None):
     fn = getattr(obj, method)
     if not callable(fn):
         raise ValueError(f"{method} is a property, not a method")
+    if method == "addHint":  # loops forever inside FontForge 20251009
+        raise ValueError("addHint hangs FontForge; set hhints or vhints with set_glyph_properties instead")
     args, kwargs = _arg(list(args or []), font), _arg(kwargs or {}, font)
-    before = sys.getrefcount(obj)
-    result = fn(*args, **kwargs)
-    # FontForge bug: some methods (glyph.export) return self without owning a reference, which frees a live object.
-    if sys.getrefcount(obj) < before + (result is obj):
-        ctypes.pythonapi.Py_IncRef(ctypes.py_object(obj))
-    return result
+    if not (method == "export" and isinstance(obj, fontforge.glyph)):
+        return fn(*args, **kwargs)
+    # FontForge 20251009 bug: exporting SVG clears the live glyph's internal pointer (the field after the object
+    # header) and drops a reference, so the glyph is unusable until the font is reopened. Put both back.
+    pointer = ctypes.c_void_p.from_address(id(obj) + object.__basicsize__)
+    saved = pointer.value
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        if saved and not pointer.value:
+            pointer.value = saved
+            ctypes.pythonapi.Py_IncRef(ctypes.py_object(obj))
 
 
 def _holder(obj, name):
@@ -212,7 +224,7 @@ def open_font(path: str, face: str | None = None):
 def list_fonts():
     """List open fonts with their ids, names, file paths and whether they have unsaved changes."""
     return [
-        {"font": k, "fontname": f.fontname, "path": f.sfd_path or f.path, "unsaved": bool(f.changed)}
+        {"font": k, "fontname": f.fontname, "path": None if f.isnew else f.sfd_path or f.path, "unsaved": bool(f.changed)}
         for k, f in open_fonts().items()
     ]
 
@@ -297,7 +309,7 @@ def glyph_info(glyph: str, properties: list[str] = ["*"], font: str | None = Non
 @tool()
 def set_glyph_properties(glyphs: list[str], properties: dict[str, Any], font: str | None = None):
     """Set properties on glyphs (["*"] for all), e.g. {"width": 600, "left_side_bearing": 40, "unicode": 65,
-    "glyphname": "A.alt", "color": 16711680, "anchorPoints": [["top", "base", 250, 700]]}."""
+    "glyphname": "A.alt", "vhints": [[50, 80]], "color": 16711680, "anchorPoints": [["top", "base", 250, 700]]}."""
     f = _font(font)
     names = _glyph_names(f, glyphs)
     for name in names:
@@ -333,7 +345,7 @@ def remove_glyphs(glyphs: list[str], font: str | None = None):
 
 @tool(read_only=True)
 def get_outline(glyph: str, layer: str = "Fore", font: str | None = None):
-    """Get a glyph's contours. Points are [x, y, on_curve, type]; type is 0 curve, 1 corner, 2 tangent, 3 hv-curve.
+    """Get a glyph's contours. Points are [x, y, on_curve, type]; type is 0 corner, 1 curve, 2 hv-curve, 3 tangent.
     Two off-curve points between on-curve points make a cubic segment (one in quadratic layers)."""
     g = _glyph(_font(font), glyph)
     return to_json(g.layers[layer]) | {"width": g.width, "references": to_json(g.references)}
@@ -591,7 +603,7 @@ def call_glyphs(
 ):
     """Call any FontForge glyph method on each glyph (["*"] for all). Examples: addReference ["acute",
     [1, 0, 0, 1, 120, 0]], appendAccent ["acute"], addAnchorPoint ["top", "base", 250, 700], addExtrema, unlinkRef,
-    getPosSub ["*"], removePosSub, addHint, autoInstr, clear. Special values work as in call_font."""
+    getPosSub ["*"], removePosSub, autoHint, autoInstr, clear. Special values work as in call_font."""
     f = _font(font)
     names = _glyph_names(f, glyphs)
     results = {n: _invoke(f[n], method, args, kwargs, f) for n in names}
@@ -663,7 +675,8 @@ def run_python(code: str):
     """Run Python inside FontForge for anything the other tools do not cover (pens, points, loops over glyphs).
     `fontforge`, `psMat` and `fonts` (open fonts by id) are defined, and variables persist between calls.
     Printed text and the value of a final expression are returned. Use export(glyph, path, *args) instead of
-    glyph.export(), which corrupts the glyph in FontForge 20251009. This can do whatever the user account can."""
+    glyph.export(), which breaks the glyph after an SVG, and assign glyph.hhints instead of addHint(), which hangs (both bugs in
+    FontForge 20251009). This can do whatever the user account can."""
     _namespace.update(
         fontforge=fontforge, psMat=psMat, fonts=dict(open_fonts()),
         export=lambda glyph, *args: _invoke(glyph, "export", args),
