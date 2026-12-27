@@ -5,6 +5,7 @@ import ctypes
 import fnmatch
 import math
 import os
+import struct
 import tempfile
 from typing import Any
 
@@ -29,7 +30,80 @@ def tool(read_only=False):
 # ---------------------------------------------------------------- helpers
 
 _fonts = {}
+_lost = {}  # font id -> what FontForge will drop when exporting that font
 _next_id = 1
+
+LOSSY_TABLES = {
+    "fvar": "variable axes", "COLR": "colour layers", "SVG ": "SVG colour glyphs",
+    "sbix": "colour bitmaps", "CBDT": "colour bitmaps",
+}  # fmt: skip
+
+
+def _woff2_tables(data):
+    known = {10: "glyf", 11: "loca", 32: "CBDT", 34: "COLR", 36: "SVG ", 37: "sbix", 47: "fvar"}
+    tags, at = set(), 48
+    for _ in range(struct.unpack_from(">H", data, 12)[0]):
+        index, transform = data[at] & 63, data[at] >> 6
+        at += 1
+        tag = known.get(index)
+        if index == 63:
+            tag = data[at : at + 4].decode("latin-1")
+            at += 4
+        tags.add(tag)
+        # The original length, then a second length when the table is transformed (glyf and loca invert the flag).
+        for _ in range(1 + (transform != 3 if tag in ("glyf", "loca") else transform != 0)):
+            while data[at] & 128:
+                at += 1
+            at += 1
+    return tags
+
+
+def _source_losses(path):
+    """What FontForge cannot write back from this font file. It says nothing when it drops variable axes."""
+    # shortcut: a compressed file (.ttf.gz) or .sfdir folder is not looked into, and a collection counts as a whole;
+    # refine this if people open those, or collections that mix variable and static fonts.
+    if path and not os.path.isfile(path):  # a font from a collection is reported as "fonts.ttc(Face Name)"
+        path = next((path[:i] for i, c in enumerate(path) if c == "(" and os.path.isfile(path[:i])), None)
+    if not path:
+        return []
+    with open(path, "rb") as file:
+        data = file.read()
+    try:
+        if data.startswith(b"SplineFontDB:"):
+            tags = {"fvar"} if b"\nMMCounts:" in data else set()
+        elif data.startswith(b"wOF2"):
+            tags = _woff2_tables(data)
+        else:
+            entry, starts = 16, [0]
+            if data.startswith(b"ttcf"):
+                starts = struct.unpack_from(f">{struct.unpack_from('>I', data, 8)[0]}I", data, 12)
+            elif data.startswith(b"wOFF"):
+                entry = 20
+            elif data[:4] not in (b"\0\1\0\0", b"OTTO", b"true"):
+                return []
+            tags = set()
+            for start in starts:
+                count, first = (12, 44) if entry == 20 else (4, 12)
+                for i in range(struct.unpack_from(">H", data, start + count)[0]):
+                    tags.add(data[start + first + entry * i :][:4].decode("latin-1"))
+    except (IndexError, struct.error):  # a damaged header that FontForge itself tolerated
+        return []
+    return sorted({LOSSY_TABLES[t] for t in tags if t in LOSSY_TABLES})
+
+
+def _refuse_loss(fonts, allow_loss):
+    lost = sorted({x for f in fonts for x in _lost[_font_id(f)]})
+    if lost and not allow_loss:
+        raise ValueError(
+            f"FontForge would drop the {' and '.join(lost)} of the original font, keeping only plain outlines in one "
+            "style. Ask the user, then pass allow_loss=true to export anyway."
+        )
+
+
+def _fonts_in(value):
+    if isinstance(value, fontforge.font):
+        return [value]
+    return [f for x in value for f in _fonts_in(x)] if isinstance(value, tuple) else []
 
 
 def open_fonts():
@@ -37,10 +111,11 @@ def open_fonts():
     global _next_id
     live = fontforge.fonts()
     for key in [k for k, f in _fonts.items() if not any(f is x for x in live)]:
-        del _fonts[key]
+        del _fonts[key], _lost[key]
     for f in live:
         if not any(f is x for x in _fonts.values()):
             _fonts[f"f{_next_id}"] = f
+            _lost[f"f{_next_id}"] = [] if f.isnew else _source_losses(f.path)
             _next_id += 1
     return _fonts
 
@@ -214,10 +289,13 @@ def new_font(family: str, style: str = "Regular", em: int = 1000, encoding: str 
 @tool()
 def open_font(path: str, face: str | None = None):
     """Open a font (.sfd .ttf .otf .woff .woff2 .pfb .svg .ufo .bdf .dfont ...) and return its id.
-    `face` picks one font inside a collection (.ttc); call_module fontsInFile lists them."""
+    `face` picks one font inside a collection (.ttc); call_module fontsInFile lists them.
+    lost_on_export names what FontForge cannot write back, such as variable axes: tell the user before editing."""
     path = _input(path)
     f = fontforge.open(f"{path}({face})" if face else path)
-    return {"font": _font_id(f), "fontname": f.fontname, "glyphs": sum(1 for _ in f.glyphs())}
+    info = {"font": _font_id(f), "fontname": f.fontname, "glyphs": sum(1 for _ in f.glyphs())}
+    lost = _lost[info["font"]]
+    return info | ({"lost_on_export": lost} if lost else {})
 
 
 @tool(read_only=True)
@@ -239,16 +317,26 @@ def save_font(path: str | None = None, font: str | None = None, overwrite: bool 
     own = f.sfd_path and os.path.abspath(f.sfd_path) == os.path.abspath(path)
     path = _output(path, overwrite or own)
     f.save(path)
-    return {"saved": path}
+    lost = [x for x in _lost[_font_id(f)] if x != "variable axes"]  # a project does keep the axes
+    return {"saved": path} | ({"not_saved": lost} if lost else {})
 
 
 @tool()
-def generate_font(path: str, flags: list[str] = ["opentype"], font: str | None = None, overwrite: bool = False):
+def generate_font(
+    path: str,
+    flags: list[str] = ["opentype"],
+    font: str | None = None,
+    overwrite: bool = False,
+    allow_loss: bool = False,
+):
     """Export a finished font. The extension picks the format: .otf .ttf .woff .woff2 .pfb .svg .ufo .cff ...
     Flags include opentype, old-kern, dummy-dsig, round, no-hints, no-flex, omit-instructions, apple, PfEd-comments.
-    For bitmap or layer options use call_font generate; for collections call_font generateTtc."""
+    For bitmap or layer options use call_font generate; for collections call_font generateTtc.
+    Refuses to drop variable axes or colours unless allow_loss is true; ask the user first."""
     path = _output(path, overwrite)
-    _font(font).generate(path, flags=tuple(flags))
+    f = _font(font)
+    _refuse_loss([f], allow_loss)
+    f.generate(path, flags=tuple(flags))
     return {"generated": path, "bytes": os.path.getsize(path) if os.path.isfile(path) else None}
 
 
@@ -584,13 +672,17 @@ def call_font(
     kwargs: dict[str, Any] = {},
     select: list[str] | None = None,
     font: str | None = None,
+    allow_loss: bool = False,
 ):
     """Call any FontForge font method. Many act on the selected glyphs: set `select` to names, or ["*"] for all.
     Examples: removeOverlap, simplify, round, autoHint, autoWidth [50], autoKern, build (accents), stroke
     ["circular", 40], italicize, changeWeight [30], addSmallCaps, unlinkReferences, mergeFonts [path],
     interpolateFonts [0.5, path], addAnchorClass, addKerningClass, removeLookup, cidFlatten, reencode ["unicode"].
-    Special values: {"font": "f2"}, {"glyph": "A"}, {"outline": "A"} (its contours), {"base64": "..."} for bytes."""
+    Special values: {"font": "f2"}, {"glyph": "A"}, {"outline": "A"} (its contours), {"base64": "..."} for bytes.
+    generate and generateTtc refuse to drop variable axes or colours unless allow_loss is true, as in generate_font."""
     f = _font(font)
+    if method in ("generate", "generateTtc"):
+        _refuse_loss([f, *_fonts_in(_arg(args, f)), *_fonts_in(tuple(_arg(kwargs, f).values()))], allow_loss)
     if select is not None:
         f.selection.select(*_glyph_names(f, select))
     result = _invoke(f, method, args, kwargs, f)
