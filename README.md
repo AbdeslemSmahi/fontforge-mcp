@@ -10,7 +10,7 @@ otherwise set `FONTFORGE_PATH` to the `fontforge` executable.
 Claude Code picks up [.mcp.json](.mcp.json) when started in this folder. To use the server from any folder:
 
 ```
-claude mcp add --scope user fontforge -- uv run --directory D:/Projects/FontAssets fontforge-mcp
+claude mcp add --scope user fontforge -- uv run --directory <this folder> fontforge-mcp
 ```
 
 Other MCP clients take the same command: `uv run --directory <this folder> fontforge-mcp`.
