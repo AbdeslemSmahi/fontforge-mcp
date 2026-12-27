@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "fontforge": {
+      "command": "uv",
+      "args": ["run", "fontforge-mcp"]
+    }
+  }
+}
