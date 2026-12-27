@@ -471,3 +471,204 @@ def validate_font(font: str | None = None):
     states = {g.glyphname: g.validation_state for g in f.glyphs()}
     problems = {n: [text for bit, text in PROBLEMS.items() if s >> bit & 1] for n, s in states.items()}
     return {n: p for n, p in problems.items() if p}
+
+
+# ---------------------------------------------------------------- OpenType features
+
+def _subtable(font, lookup, kind, feature, scripts):
+    """Find or create a lookup with one subtable."""
+    if lookup not in font.gsub_lookups + font.gpos_lookups:
+        font.addLookup(lookup, kind, (), ((feature, _arg(scripts)),))
+    elif font.getLookupInfo(lookup)[0] != kind:
+        raise ValueError(f"lookup {lookup!r} exists with type {font.getLookupInfo(lookup)[0]}; choose another name")
+    if not font.getLookupSubtables(lookup):
+        font.addLookupSubtable(lookup, f"{lookup}-1")
+    return font.getLookupSubtables(lookup)[0]
+
+
+LATIN = [["DFLT", ["dflt"]], ["latn", ["dflt"]]]
+
+
+@tool(read_only=True)
+def list_lookups(font: str | None = None):
+    """List GSUB and GPOS lookups with type, flags, features (tag, scripts, languages) and subtables."""
+    f = _font(font)
+    return [
+        dict(zip(("type", "flags", "features"), f.getLookupInfo(name)), name=name, subtables=f.getLookupSubtables(name))
+        for name in f.gsub_lookups + f.gpos_lookups
+    ]
+
+
+@tool()
+def add_substitution(
+    feature: str,
+    kind: str,
+    rules: dict[str, list[str]],
+    scripts: list = LATIN,
+    lookup: str | None = None,
+    font: str | None = None,
+):
+    """Add an OpenType substitution. `kind` is single, multiple, alternate or ligature. `rules` maps a glyph to its
+    replacement(s), {"a": ["a.sc"]}; for ligature it maps the ligature to its parts, {"f_i": ["f", "i"]}.
+    `feature` is a tag such as liga, smcp, ss01. For contextual rules use apply_features."""
+    f = _font(font)
+    if kind not in ("single", "multiple", "alternate", "ligature"):
+        raise ValueError("kind must be single, multiple, alternate or ligature")
+    for name, targets in rules.items():
+        _glyph_names(f, [name, *targets])
+        if not targets or (kind == "single" and len(targets) != 1):
+            raise ValueError(f"wrong number of glyphs for {name!r}")
+    subtable = _subtable(f, lookup or f"{feature}-{kind}", f"gsub_{kind}", feature, scripts)
+    for name, targets in rules.items():
+        f[name].addPosSub(subtable, targets[0] if kind == "single" else tuple(targets))
+    return {"subtable": subtable, "rules": len(rules)}
+
+
+@tool()
+def set_kerning(pairs: list[list], scripts: list = LATIN, lookup: str = "kern", font: str | None = None):
+    """Set kerning pairs, [["A", "V", -80], ...], in font units. Existing pairs are updated.
+    For class kerning use call_font addKerningClass, or autoKern to compute it."""
+    f = _font(font)
+    for left, right, _ in pairs:
+        _glyph_names(f, [left, right])
+    subtable = _subtable(f, lookup, "gpos_pair", "kern", scripts)
+    for left, right, value in pairs:
+        f[left].addPosSub(subtable, right, int(value))
+    return {"subtable": subtable, "pairs": len(pairs)}
+
+
+@tool()
+def apply_features(code: str | None = None, path: str | None = None, font: str | None = None):
+    """Add OpenType features written in Adobe feature syntax, from text or from a .fea file."""
+    f = _font(font)
+    if (code is None) == (path is None):
+        raise ValueError("give either code or path")
+    before = f.gsub_lookups + f.gpos_lookups
+    with tempfile.TemporaryDirectory() as folder:
+        if code is not None:
+            path = os.path.join(folder, "features.fea")
+            with open(path, "w", encoding="utf-8") as out:
+                out.write(code)
+        f.mergeFeature(_input(path))
+    return {"added_lookups": [x for x in f.gsub_lookups + f.gpos_lookups if x not in before]}
+
+
+@tool(read_only=True)
+def get_features(font: str | None = None):
+    """Return all the font's OpenType features as Adobe feature code."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "features.fea")
+        _font(font).generateFeatureFile(path)
+        with open(path, encoding="utf-8") as code:
+            return code.read()
+
+
+# ---------------------------------------------------------------- the rest of the FontForge API
+
+@tool()
+def call_font(
+    method: str,
+    args: list = [],
+    kwargs: dict[str, Any] = {},
+    select: list[str] | None = None,
+    font: str | None = None,
+):
+    """Call any FontForge font method. Many act on the selected glyphs: set `select` to names, or ["*"] for all.
+    Examples: removeOverlap, simplify, round, autoHint, autoWidth [50], autoKern, build (accents), stroke
+    ["circular", 40], italicize, changeWeight [30], addSmallCaps, unlinkReferences, mergeFonts [path],
+    interpolateFonts [0.5, path], addAnchorClass, addKerningClass, removeLookup, cidFlatten, reencode ["unicode"].
+    Special values: {"font": "f2"}, {"glyph": "A"}, {"outline": "A"} (its contours), {"base64": "..."} for bytes."""
+    f = _font(font)
+    if select is not None:
+        f.selection.select(*_glyph_names(f, select))
+    result = _invoke(f, method, args, kwargs, f)
+    return {"ok": True} if result is f else result
+
+
+@tool()
+def call_glyphs(
+    method: str, glyphs: list[str], args: list = [], kwargs: dict[str, Any] = {}, font: str | None = None
+):
+    """Call any FontForge glyph method on each glyph (["*"] for all). Examples: addReference ["acute",
+    [1, 0, 0, 1, 120, 0]], appendAccent ["acute"], addAnchorPoint ["top", "base", 250, 700], addExtrema, unlinkRef,
+    getPosSub ["*"], removePosSub, addHint, autoInstr, clear. Special values work as in call_font."""
+    f = _font(font)
+    names = _glyph_names(f, glyphs)
+    results = {n: _invoke(f[n], method, args, kwargs, f) for n in names}
+    returned = {n: to_json(r) for n, r in results.items() if not isinstance(r, fontforge.glyph)}
+    return returned or {"changed": len(names)}
+
+
+@tool()
+def call_outline(
+    method: str,
+    glyph: str,
+    args: list = [],
+    kwargs: dict[str, Any] = {},
+    contour: int | None = None,
+    layer: str = "Fore",
+    font: str | None = None,
+):
+    """Call any FontForge layer method on a glyph's outline, or a contour method when `contour` (index) is given.
+    Examples: reverseDirection, isClockwise, makeFirst [2], insertPoint, xBoundsAtY [100], selfIntersects,
+    stemControl, exclude [{"outline": "B"}]."""
+    f = _font(font)
+    g = _glyph(f, glyph)
+    outline = g.layers[layer]
+    target = outline if contour is None else outline[contour]
+    result = _invoke(target, method, args, kwargs, f)
+    if result is not None and result is not target:
+        return result
+    if contour is not None:
+        outline[contour] = target
+    g.layers[layer] = outline
+    return {"ok": True}
+
+
+@tool()
+def call_module(function: str, args: list = [], kwargs: dict[str, Any] = {}, module: str = "fontforge"):
+    """Call any function of the fontforge or psMat module. Examples: fontsInFile [path], nameFromUnicode [65],
+    unicodeFromName ["A"], UnicodeNameFromLib [65], getPrefs, setPrefs, loadNamelist, version."""
+    modules = {"fontforge": fontforge, "psMat": psMat}
+    if module not in modules:
+        raise ValueError("module must be fontforge or psMat")
+    return _invoke(modules[module], function, args, kwargs)
+
+
+@tool(read_only=True)
+def api_help(name: str = ""):
+    """List the methods and properties of a FontForge object, or describe one: "font", "glyph.stroke", "psMat".
+    Objects: fontforge psMat font glyph layer contour point selection private math glyphPen.
+    Arguments are documented at https://fontforge.org/docs/scripting/python/fontforge.html"""
+    objects = {"fontforge": fontforge, "psMat": psMat}
+    for kind in "font glyph layer contour point selection private math glyphPen".split():
+        objects[kind] = getattr(fontforge, kind)
+    if not name:
+        return list(objects)
+    kind, _, member = name.partition(".")
+    if kind not in objects or (member and not hasattr(objects[kind], member)):
+        raise ValueError(f"unknown name {name!r}; objects are {list(objects)}")
+    if member:
+        return {"name": name, "help": getattr(objects[kind], member).__doc__}
+    names = _members(objects[kind])
+    methods = [n for n in names if callable(getattr(objects[kind], n))]
+    return {"methods": methods, "properties": [n for n in names if n not in methods]}
+
+
+_namespace = {}
+
+
+@tool()
+def run_python(code: str):
+    """Run Python inside FontForge for anything the other tools do not cover (pens, points, loops over glyphs).
+    `fontforge`, `psMat` and `fonts` (open fonts by id) are defined, and variables persist between calls.
+    Printed text and the value of a final expression are returned. Use export(glyph, path, *args) instead of
+    glyph.export(), which corrupts the glyph in FontForge 20251009. This can do whatever the user account can."""
+    _namespace.update(
+        fontforge=fontforge, psMat=psMat, fonts=dict(open_fonts()),
+        export=lambda glyph, *args: _invoke(glyph, "export", args),
+    )  # fmt: skip
+    tree = ast.parse(code)
+    last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
+    exec(compile(tree, "<run_python>", "exec"), _namespace)
+    return eval(compile(ast.Expression(last.value), "<run_python>", "eval"), _namespace) if last else None
