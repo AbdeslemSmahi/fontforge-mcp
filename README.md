@@ -22,6 +22,7 @@ Other MCP clients take the same command: `uv run --directory <this folder> fontf
 | Files | `new_font` `open_font` `list_fonts` `save_font` `generate_font` `close_font` |
 | Font and glyph data | `font_info` `set_font_properties` `list_glyphs` `glyph_info` `set_glyph_properties` `create_glyph` `remove_glyphs` |
 | Outlines | `get_outline` `set_outline` `import_outline` `export_glyph` `transform_glyphs` `render_text` `validate_font` |
+| Layers and guides | `add_layer` `remove_layer` `copy_layer` `get_guides` `set_guides` |
 | OpenType | `list_lookups` `add_substitution` `set_kerning` `apply_features` `get_features` |
 | Everything else | `call_font` `call_glyphs` `call_outline` `call_module` `api_help` `run_python` |
 
@@ -32,6 +33,9 @@ a script inside FontForge.
 ## Good to know
 
 - Edits stay in memory until `save_font` or `generate_font`. Existing files are only replaced with `overwrite=true`.
+- FontForge cannot write variable axes or colour glyphs (`COLR`, `SVG`, `sbix`, `CBDT`) and drops them silently.
+  Opening such a font reports it, and exporting is refused unless `allow_loss=true`. Exports made inside `run_python`
+  are not checked.
 - `run_python` runs any code with your user's permissions, and other tools read and write files. Approve calls accordingly.
 - FontForge runs in its own process. If it crashes or an operation takes over 10 minutes, the server reports it and
   restarts FontForge on the next call; unsaved fonts are lost.
