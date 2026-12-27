@@ -53,7 +53,7 @@ def test_run_python_and_crash_recovery(demo):
 def test_over_stdio():
     async def session():
         async with Client(StdioServerParameters(command="uv", args=["run", "fontforge-mcp"])) as client:
-            assert len((await client.list_tools()).tools) == 31
+            assert len((await client.list_tools()).tools) == 36
             return (await client.call_tool("new_font", {"family": "Demo"})).content[0].text
 
     assert json.loads(asyncio.run(session())) == {"font": "f1"}

@@ -439,6 +439,16 @@ def get_outline(glyph: str, layer: str = "Fore", font: str | None = None):
     return to_json(g.layers[layer]) | {"width": g.width, "references": to_json(g.references)}
 
 
+def _contour(data, quadratic):
+    contour = fontforge.contour()
+    contour.is_quadratic = quadratic
+    for x, y, *rest in data["points"]:
+        on_curve = bool(rest[0]) if rest else True
+        contour += fontforge.point(x, y, on_curve, rest[1] if len(rest) > 1 else fontforge.splineCorner)
+    contour.closed = data.get("closed", True)
+    return contour
+
+
 @tool()
 def set_outline(glyph: str, contours: list[dict[str, Any]], layer: str = "Fore", font: str | None = None):
     """Replace a glyph's contours. Each is {"points": [[x, y, on_curve, type], ...], "closed": true}, as returned by
@@ -447,13 +457,7 @@ def set_outline(glyph: str, contours: list[dict[str, Any]], layer: str = "Fore",
     outline = fontforge.layer()
     outline.is_quadratic = g.layers[layer].is_quadratic
     for data in contours:
-        contour = fontforge.contour()
-        contour.is_quadratic = outline.is_quadratic
-        for x, y, *rest in data["points"]:
-            on_curve = bool(rest[0]) if rest else True
-            contour += fontforge.point(x, y, on_curve, rest[1] if len(rest) > 1 else fontforge.splineCorner)
-        contour.closed = data.get("closed", True)
-        outline += contour
+        outline += _contour(data, outline.is_quadratic)
     g.layers[layer] = outline
     return to_json(g.layers[layer])
 
@@ -541,7 +545,8 @@ def transform_glyphs(
     translate: list[float] = [0, 0],
     font: str | None = None,
 ):
-    """Scale, then skew, rotate (both in degrees) and move glyphs (["*"] for all) around the origin."""
+    """Scale, then skew, rotate (both in degrees) and move glyphs (["*"] for all) around the origin.
+    This changes every layer; for a single layer use call_outline transform."""
     f = _font(font)
     names = _glyph_names(f, glyphs)
     matrix = psMat.scale(*scale)
@@ -571,6 +576,88 @@ def validate_font(font: str | None = None):
     states = {g.glyphname: g.validation_state for g in f.glyphs()}
     problems = {n: [text for bit, text in PROBLEMS.items() if s >> bit & 1] for n, s in states.items()}
     return {n: p for n, p in problems.items() if p}
+
+
+# ---------------------------------------------------------------- layers and guide lines
+
+# Never read font.layers[name]: each read drops a reference to the font, which can free it (FontForge 20251009).
+
+
+@tool()
+def add_layer(name: str, quadratic: bool | None = None, background: bool = False, font: str | None = None):
+    """Add an empty drawing layer to every glyph, e.g. for sketches or an alternative version. font_info lists layers;
+    get_outline, set_outline and call_outline take a layer name. `quadratic` defaults to the font's own curve type.
+    call_font and call_glyphs change only the active layer (set_font_properties {"activeLayer": name}), except that
+    transforms, transform_glyphs included, move every layer; to move one layer use call_outline transform.
+    To export a layer use call_font generate with kwargs {"layer": name}."""
+    f = _font(font)
+    if name in f.layers:
+        raise ValueError(f"a layer named {name!r} already exists")
+    f.layers.add(name, bool(f.is_quadratic) if quadratic is None else quadratic, background)
+    return {"layers": to_json(f.layers)}
+
+
+@tool()
+def remove_layer(name: str, font: str | None = None):
+    """Delete a layer and everything drawn on it, in every glyph. Back and Fore cannot be removed."""
+    f = _font(font)
+    del f.layers[name]
+    return {"layers": to_json(f.layers)}
+
+
+@tool()
+def copy_layer(source: str, target: str, glyphs: list[str], font: str | None = None):
+    """Copy contours and references from one layer to another (["*"] for all glyphs), replacing the target's."""
+    f = _font(font)
+    names = _glyph_names(f, glyphs)
+    for layer in (source, target):
+        if layer not in f.layers:
+            raise ValueError(f"no layer named {layer!r}; layers are {to_json(f.layers)}")
+    for name in names:
+        g = f[name]
+        g.layers[target] = g.layers[source]
+        g.layerrefs[target] = g.layerrefs[source]
+    return {"copied": len(names)}
+
+
+@tool(read_only=True)
+def get_guides(font: str | None = None):
+    """List the font's guide lines in the form set_guides takes."""
+    guides = []
+    for contour in _font(font).guide:
+        points = [(p.x, p.y) for p in contour]
+        if len(points) == 2 and points[0][1] == points[1][1]:
+            guide = {"y": points[0][1]}
+        elif len(points) == 2 and points[0][0] == points[1][0]:
+            guide = {"x": points[0][0]}
+        else:
+            guide = to_json(contour)
+        guides.append(guide | ({"name": contour.name} if contour.name else {}))
+    return guides
+
+
+@tool()
+def set_guides(guides: list[dict[str, Any]], font: str | None = None):
+    """Replace the font's guide lines, which show behind every glyph in FontForge and are never exported. Each is
+    {"y": 500} (horizontal), {"x": 80} (vertical), or {"points": [[x, y], [x, y]], "closed": false} for any shape,
+    plus an optional "name". To add one, pass the result of get_guides with the new guide appended."""
+    f = _font(font)
+    far = f.em * 2
+    layer = fontforge.layer()
+    layer.is_quadratic = f.guide.is_quadratic
+    for guide in guides:
+        if len({"x", "y", "points"} & set(guide)) != 1:
+            raise ValueError(f"each guide needs exactly one of x, y or points: {guide}")
+        if "y" in guide:
+            guide = guide | {"points": [[-far, guide["y"]], [far, guide["y"]]], "closed": False}
+        elif "x" in guide:
+            guide = guide | {"points": [[guide["x"], -far], [guide["x"], far]], "closed": False}
+        contour = _contour(guide, layer.is_quadratic)
+        if "name" in guide:
+            contour.name = guide["name"]
+        layer += contour
+    f.guide = layer
+    return {"guides": len(guides)}
 
 
 # ---------------------------------------------------------------- OpenType features
@@ -767,8 +854,8 @@ def run_python(code: str):
     """Run Python inside FontForge for anything the other tools do not cover (pens, points, loops over glyphs).
     `fontforge`, `psMat` and `fonts` (open fonts by id) are defined, and variables persist between calls.
     Printed text and the value of a final expression are returned. Use export(glyph, path, *args) instead of
-    glyph.export(), which breaks the glyph after an SVG, and assign glyph.hhints instead of addHint(), which hangs (both bugs in
-    FontForge 20251009). This can do whatever the user account can."""
+    glyph.export(), which breaks the glyph after an SVG, and assign glyph.hhints instead of addHint(), which hangs. Reading
+    font.layers[name] can free the font; use glyph.layers[name]. (All bugs in FontForge 20251009.) This can do whatever the user account can."""
     _namespace.update(
         fontforge=fontforge, psMat=psMat, fonts=dict(open_fonts()),
         export=lambda glyph, *args: _invoke(glyph, "export", args),
