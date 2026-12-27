@@ -57,3 +57,7 @@ uv run pytest
 
 [tools.py](src/fontforge_mcp/tools.py) holds every tool: the [server](src/fontforge_mcp/server.py) reads the signatures
 and the [worker](src/fontforge_mcp/worker.py) runs them inside FontForge. Tests need FontForge installed.
+
+## Licence
+
+[MIT](LICENSE)

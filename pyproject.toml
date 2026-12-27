@@ -3,6 +3,7 @@ name = "fontforge-mcp"
 version = "0.1.0"
 description = "MCP server that gives AI assistants full control of FontForge"
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Abdeslem" }
 ]
