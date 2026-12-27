@@ -1,0 +1,24 @@
+[project]
+name = "fontforge-mcp"
+version = "0.1.0"
+description = "MCP server that gives AI assistants full control of FontForge"
+readme = "README.md"
+authors = [
+    { name = "Abdeslem" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2.4.1",
+]
+
+[project.scripts]
+fontforge-mcp = "fontforge_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.11.2,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
