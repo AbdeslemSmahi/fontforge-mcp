@@ -30,6 +30,12 @@ FontForge has over 300 methods and properties. Giving each its own tool would fl
 jobs have a tool and the `call_*` tools reach every other method by name. `api_help` lists them, and `run_python` runs
 a script inside FontForge.
 
+## Skill
+
+[.claude/skills/fontforge](.claude/skills/fontforge/SKILL.md) teaches Claude to use these tools well: the order of work,
+letter proportions, spacing, kerning, naming, licences and export, with tested recipes. Claude Code loads it in this
+folder. To have it everywhere, copy the folder to `~/.claude/skills/`.
+
 ## Good to know
 
 - Edits stay in memory until `save_font` or `generate_font`. Existing files are only replaced with `overwrite=true`.
